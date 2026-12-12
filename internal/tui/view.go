@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/muesli/termenv"
 
 	"github.com/dnr/canute/internal/model"
 	"github.com/dnr/canute/internal/people"
@@ -22,7 +23,6 @@ var (
 	actionStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("209")).Bold(true)
 	infoStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("179"))
 	headerStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("75")).Bold(true)
-	selStyle     = lipgloss.NewStyle().Background(lipgloss.Color("237"))
 	unseenStyle  = lipgloss.NewStyle().Bold(true)
 	newStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("114"))
 	insiderStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("255"))
@@ -35,6 +35,23 @@ var (
 var bucketColor = map[triage.Bucket]string{
 	triage.BAction: "209", triage.BMine: "80", triage.BInvolved: "141",
 	triage.BArea: "114", triage.BMaybe: "179", triage.BLow: "244", triage.BMuted: "240", triage.BHidden: "240",
+}
+
+// selBG is the selected row's background (xterm-256 color 237).
+const selBG = "\x1b[48;5;237m"
+
+// withBackground paints bg behind an already-styled line, across the full
+// width. Styled segments end with a reset, which would clear the
+// background, so it's re-applied after each one. With no color output (e.g.
+// tests), the line is returned unchanged.
+func withBackground(line string, width int, bg string) string {
+	if lipgloss.ColorProfile() == termenv.Ascii {
+		return line
+	}
+	line = strings.ReplaceAll(line, "\x1b[0m", "\x1b[0m"+bg)
+	line = strings.ReplaceAll(line, "\x1b[m", "\x1b[m"+bg)
+	pad := max(0, width-lipgloss.Width(line))
+	return bg + line + strings.Repeat(" ", pad) + "\x1b[0m"
 }
 
 // person renders a name with insider/outsider/bot styling.
@@ -143,7 +160,7 @@ func (m *Model) renderRow(r row, selected bool) string {
 		dim.Render(fmt.Sprintf(" %4s ", age)) + newStyle.Render(fmt.Sprintf("%4s", newCount))
 	line := cursor + dot + left + titleOut + noteOut + strings.Repeat(" ", max(0, pad)) + right
 	if selected {
-		return selStyle.Render(line)
+		return withBackground(line, m.width, selBG)
 	}
 	return line
 }
