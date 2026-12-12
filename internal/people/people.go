@@ -78,6 +78,16 @@ func New(me string, rows map[string]store.PersonRow, cfg map[string]config.Perso
 
 func (d *Directory) Me() string { return d.me }
 
+// SetName sets (or with "" clears) a display-name override.
+func (d *Directory) SetName(login, name string) {
+	p := d.byName[strings.ToLower(login)]
+	if p == nil {
+		p = &Person{Login: login}
+		d.byName[strings.ToLower(login)] = p
+	}
+	p.Name = name
+}
+
 // Lookup returns info for an actor, combining stored data with what the actor
 // itself says (bot flag, author association).
 func (d *Directory) Lookup(a model.Actor) Person {

@@ -28,7 +28,8 @@ summarize; don't ask about routine choices.
 
 ## Config and state
 
-- Config: `~/.config/canute/config.toml` (repos, teams, rules, people aliases).
+- Config: `~/.config/canute/config.toml` (repos, teams, rules). Name aliases:
+  `~/.config/canute/people.toml` (written by the TUI `A` key; overrides [people]).
 - DB: `~/.local/state/canute/canute.db`. Quickfix files: `~/.local/state/canute/qf/`.
 - Token: `gh auth token` (classic `repo` scope covers notifications).
 

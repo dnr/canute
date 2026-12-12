@@ -3,6 +3,7 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -57,13 +58,15 @@ type Repo struct {
 }
 
 type Person struct {
-	Name string `toml:"name"`
+	Name string `toml:"name,omitempty"`
 	// Member overrides org membership (e.g. former employees: true).
-	Member *bool `toml:"member"`
-	Bot    bool  `toml:"bot"`
+	Member *bool `toml:"member,omitempty"`
+	Bot    bool  `toml:"bot,omitempty"`
 	// Teams you consider this person part of (free-form labels, usable in rules).
-	Teams []string `toml:"teams"`
+	Teams []string `toml:"teams,omitempty"`
 }
+
+func (p Person) empty() bool { return p.Name == "" && p.Member == nil && !p.Bot && len(p.Teams) == 0 }
 
 type Buckets struct {
 	// Score thresholds for the "area" and "maybe" buckets; below maybe is "low".
@@ -147,7 +150,95 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	c.applyDefaults()
+	if err := c.loadPeople(); err != nil {
+		return nil, err
+	}
 	return c, nil
+}
+
+// PeoplePath is people.toml next to the config file. canute writes aliases
+// there (the A key); it's also fine to edit by hand. Entries override
+// [people] in config.toml field by field.
+func PeoplePath(c *Config) string {
+	return filepath.Join(filepath.Dir(c.Path), "people.toml")
+}
+
+func readPeople(path string) (map[string]Person, error) {
+	out := map[string]Person{}
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return out, nil
+	}
+	if _, err := toml.DecodeFile(path, &out); err != nil {
+		return nil, fmt.Errorf("loading %s: %w", path, err)
+	}
+	return out, nil
+}
+
+func (c *Config) loadPeople() error {
+	ps, err := readPeople(PeoplePath(c))
+	if err != nil {
+		return err
+	}
+	if c.People == nil {
+		c.People = map[string]Person{}
+	}
+	for login, p := range ps {
+		base := c.People[login]
+		if p.Name != "" {
+			base.Name = p.Name
+		}
+		if p.Member != nil {
+			base.Member = p.Member
+		}
+		if p.Bot {
+			base.Bot = true
+		}
+		if len(p.Teams) > 0 {
+			base.Teams = p.Teams
+		}
+		c.People[login] = base
+	}
+	return nil
+}
+
+// SetAlias sets (or with name "", clears) the display name for login in
+// people.toml, and updates c.People.
+func SetAlias(c *Config, login, name string) error {
+	path := PeoplePath(c)
+	ps, err := readPeople(path)
+	if err != nil {
+		return err
+	}
+	p := ps[login]
+	p.Name = name
+	if p.empty() {
+		delete(ps, login)
+	} else {
+		ps[login] = p
+	}
+	var buf bytes.Buffer
+	buf.WriteString("# People: display-name aliases etc. Written by canute (A in the list);\n")
+	buf.WriteString("# fine to edit by hand. Same fields as [people.<login>] in config.toml.\n\n")
+	if err := toml.NewEncoder(&buf).Encode(ps); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, buf.Bytes(), 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	if c.People == nil {
+		c.People = map[string]Person{}
+	}
+	cp := c.People[login]
+	cp.Name = name
+	c.People[login] = cp
+	return nil
 }
 
 // ApplyDefaults fills unset fields (Load does this; tests building a Config

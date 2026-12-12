@@ -369,7 +369,7 @@ func (c *Context) Assess(it *model.Item) *Assessment {
 		a.HiddenWhy = "done " + st.DoneAt.Local().Format("Jan 2 15:04")
 	case a.Mine && open:
 		a.Bucket = BMine
-	case a.Involved && (open || a.Unseen()):
+	case a.Involved:
 		a.Bucket = BInvolved
 	default:
 		a.Bucket = c.Scorer.bucketFor(a.Score)

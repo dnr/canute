@@ -168,13 +168,12 @@ func SortAssessments(as []*triage.Assessment) {
 		if x.Bucket != y.Bucket {
 			return x.Bucket < y.Bucket
 		}
-		switch x.Bucket {
-		case triage.BArea, triage.BMaybe, triage.BLow:
-			if x.Unseen() != y.Unseen() {
-				return x.Unseen()
-			}
+		// Order must not depend on seen state, so that viewing an item
+		// doesn't move it.
+		if !x.SortTime().Equal(y.SortTime()) {
+			return x.SortTime().After(y.SortTime())
 		}
-		return x.SortTime().After(y.SortTime())
+		return x.Item.Key < y.Item.Key
 	})
 }
 

@@ -14,7 +14,7 @@ priority order:
 |------------|---------|
 | `action`   | The ball is in your court (see "Action reasons"). Not affected by score. |
 | `mine`     | You authored it, it's open, and nothing needs you right now. |
-| `involved` | You participated (commented/reviewed/pushed), are assigned, were directly asked for review, or GitHub says you're involved (`involves:@me` search, or a notification with reason author/comment/mention/assign/manual/state_change). Shown while open or when there's new activity. |
+| `involved` | You participated (commented/reviewed/pushed), are assigned, were directly asked for review, or GitHub says you're involved (`involves:@me` search, or a notification with reason author/comment/mention/assign/manual/state_change), or you promoted it (`i`). |
 | `area`     | score ≥ `buckets.area` (default 50) |
 | `maybe`    | score ≥ `buckets.maybe` (default 20) |
 | `low`      | everything else (collapsed in the TUI) |

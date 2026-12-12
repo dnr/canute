@@ -60,6 +60,14 @@ type Model struct {
 	search        string
 	searching     bool
 
+	// prompt is a one-line text input shown in the status line.
+	prompt *prompt
+
+	// lastArrow detects bursts of arrow keys (mouse wheel via xterm
+	// alternate scroll) so the list moves one row per wheel event.
+	lastArrow    time.Time
+	lastArrowKey string
+
 	as   []*triage.Assessment
 	tc   *triage.Context
 	rows []row
@@ -385,6 +393,9 @@ func (m *Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if key != "D" {
 		m.confirmBulk = nil
 	}
+	if m.prompt != nil {
+		return m, m.promptKey(k)
+	}
 	if m.searching {
 		switch key {
 		case "enter":
@@ -423,11 +434,15 @@ func (m *Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "q":
 		return m, tea.Quit
 	case "j", "down":
-		m.cur++
-		m.fixCursor(1)
+		if !m.wheelBurst(key) {
+			m.cur++
+			m.fixCursor(1)
+		}
 	case "k", "up":
-		m.cur--
-		m.fixCursor(-1)
+		if !m.wheelBurst(key) {
+			m.cur--
+			m.fixCursor(-1)
+		}
 	case "J", "pgdown", "ctrl+d":
 		m.cur += m.listHeight() / 2
 		m.fixCursor(1)
@@ -470,6 +485,10 @@ func (m *Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode = modeHelp
 	case "D":
 		return m, m.bulkDone()
+	case "A":
+		if x := m.current(); x != nil {
+			m.startAlias(x.Item.Author.Login)
+		}
 	default:
 		if cmd, ok := m.itemKey(key); ok {
 			return m, cmd
@@ -477,6 +496,30 @@ func (m *Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	m.scrollToCursor()
 	return m, nil
+}
+
+// wheelBurst reports whether an arrow key arrived as part of a burst (xterm
+// sends several arrows per wheel notch in alternate scroll mode; nobody types
+// that fast), so the list moves one row per notch.
+func (m *Model) wheelBurst(key string) bool {
+	if key != "up" && key != "down" {
+		return false
+	}
+	now := time.Now()
+	burst := key == m.lastArrowKey && now.Sub(m.lastArrow) < 8*time.Millisecond
+	m.lastArrow, m.lastArrowKey = now, key
+	return burst
+}
+
+// cursorTo moves the cursor to an item's row, if visible.
+func (m *Model) cursorTo(k model.Key) {
+	for i, r := range m.rows {
+		if !r.header && r.x.Item.Key == k {
+			m.cur = i
+			m.scrollToCursor()
+			return
+		}
+	}
 }
 
 func (m *Model) nextBucket(dir int) {
@@ -721,6 +764,7 @@ func (m *Model) closeDetail(markSeen bool) tea.Cmd {
 			st.SeenAt = opened
 			if err := m.App.SetState(k, "view", st); err == nil {
 				m.applyLocal(map[model.Key]store.UserState{k: st})
+				m.cursorTo(k)
 			}
 		}
 	}
@@ -730,7 +774,7 @@ func (m *Model) closeDetail(markSeen bool) tea.Cmd {
 func (m *Model) detailKeyHandler(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := k.String()
 	switch key {
-	case "q", "esc", "h", "left", "backspace":
+	case "q", "esc", "h", "left", "backspace", "u":
 		return m, m.closeDetail(true)
 	case "w":
 		m.showWhy = !m.showWhy
@@ -777,7 +821,9 @@ func (m *Model) View() string {
 
 func (m *Model) statusLine() string {
 	left := ""
-	if m.searching {
+	if m.prompt != nil {
+		left = m.prompt.label + m.prompt.buf + "█"
+	} else if m.searching {
 		left = "/" + m.search + "█"
 	} else if m.status != "" {
 		left = m.status
@@ -802,9 +848,7 @@ func (m *Model) statusLine() string {
 func (m *Model) headerLine() string {
 	counts := map[triage.Bucket]int{}
 	for _, x := range m.as {
-		if x.Bucket <= triage.BInvolved || x.Unseen() {
-			counts[x.Bucket]++
-		}
+		counts[x.Bucket]++
 	}
 	var parts []string
 	for _, b := range triage.AllBuckets[:triage.BMuted] {
@@ -854,14 +898,14 @@ var helpText = `canute keys
   tab/S-tab next/prev bucket   f   flag/unflag: put in action ("flagged by you")
   enter/o/l open detail        i   promote/unpromote to involved
   a         inbox/all/muted    U   clear done/mute/snooze
-  z         expand low bucket  u   undo last change
+  z         expand low bucket  u   undo last change (list only)
   /         search, esc clears x   mark seen (clears • and +N)
   D D       done whole bucket  y   copy URL (primary + clipboard)
   r         sync now           O   open in browser (xdg-open)
-  q         quit               c   craft: review in a rev lane / commands
-                                   for your own PR
+  A         alias the author   c   craft: review in a rev lane / commands
+  q         quit                   for your own PR
  detail
-  q/esc/h   back (marks seen)  w   toggle score explanation
+  q/u/esc/h back (marks seen)  w   toggle score explanation
   n/N       next/prev item     j/k, space, pgup/pgdn, wheel: scroll
 
  legend

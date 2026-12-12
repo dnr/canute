@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -21,7 +22,7 @@ var ansiRE = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 func setup(t *testing.T) *Model {
 	t.Helper()
 	dir := t.TempDir()
-	cfg := &config.Config{Me: "me", Org: "org", StateDir: dir,
+	cfg := &config.Config{Me: "me", Org: "org", StateDir: dir, Path: filepath.Join(dir, "config.toml"),
 		Repos:  []config.Repo{{Name: "org/repo", Poll: true}},
 		Rules:  []config.Rule{{Name: "area", When: `AnyFile("svc/")`, Score: int64(60)}},
 		Notify: config.Notify{Command: []string{}}}
@@ -82,6 +83,12 @@ func key(m *Model, k string) {
 		msg = tea.KeyMsg{Type: tea.KeyEnter}
 	case "esc":
 		msg = tea.KeyMsg{Type: tea.KeyEsc}
+	case "down":
+		msg = tea.KeyMsg{Type: tea.KeyDown}
+	case "backspace":
+		msg = tea.KeyMsg{Type: tea.KeyBackspace}
+	case "ctrl+u":
+		msg = tea.KeyMsg{Type: tea.KeyCtrlU}
 	default:
 		msg = tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)}
 	}
@@ -195,5 +202,76 @@ func TestOpenKeys(t *testing.T) {
 	key(m, "o")
 	if m.mode != modeDetail {
 		t.Fatal("o should open detail")
+	}
+}
+
+func TestNavigationStable(t *testing.T) {
+	m := setup(t)
+	key(m, "j") // #2, unseen, in area
+	before := view(m)
+	key(m, "o")
+	key(m, "q")
+	if x := m.current(); x == nil || x.Item.Number != 2 {
+		t.Fatalf("cursor moved to %v", x)
+	}
+	after := view(m)
+	// Only the new-activity markers should differ.
+	strip := func(s string) string {
+		return regexp.MustCompile(`•|\+\d+`).ReplaceAllStringFunc(s, func(m string) string {
+			return strings.Repeat(" ", len([]rune(m)))
+		})
+	}
+	if strip(before) != strip(after) {
+		t.Errorf("view changed:\n%s\n---\n%s", before, after)
+	}
+}
+
+func TestWheelBurst(t *testing.T) {
+	m := setup(t)
+	key(m, "z") // expand low so there are 3 items
+	key(m, "down")
+	key(m, "down") // same burst: ignored
+	key(m, "down")
+	if x := m.current(); x == nil || x.Item.Number != 2 {
+		t.Fatalf("after wheel burst cursor on %v", x)
+	}
+	key(m, "j")
+	if x := m.current(); x == nil || x.Item.Number != 3 {
+		t.Fatalf("after j cursor on %v", x)
+	}
+}
+
+func TestAliasPrompt(t *testing.T) {
+	m := setup(t)
+	key(m, "j") // zed's PR
+	key(m, "A")
+	if v := view(m); !strings.Contains(v, "display name for @zed") {
+		t.Fatalf("no prompt:\n%s", v)
+	}
+	key(m, "ctrl+u")
+	for _, r := range "Zed Z" {
+		key(m, string(r))
+	}
+	key(m, "enter")
+	if v := view(m); !strings.Contains(v, "⊕Zed Z (@zed)") {
+		t.Fatalf("alias not shown:\n%s", v)
+	}
+	data, err := os.ReadFile(filepath.Join(m.App.Cfg.StateDir, "people.toml"))
+	if err != nil || !strings.Contains(string(data), `name = "Zed Z"`) {
+		t.Fatalf("people.toml: %v\n%s", err, data)
+	}
+	// Loads back.
+	cfg, err := config.Load(m.App.Cfg.Path)
+	if err != nil || cfg.People["zed"].Name != "Zed Z" {
+		t.Fatalf("reload: %v %+v", err, cfg.People)
+	}
+}
+
+func TestDetailUGoesBack(t *testing.T) {
+	m := setup(t)
+	key(m, "o")
+	key(m, "u")
+	if m.mode != modeList {
+		t.Fatal("u in detail should go back to list")
 	}
 }

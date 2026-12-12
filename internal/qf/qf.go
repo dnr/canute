@@ -22,14 +22,36 @@ type Options struct {
 	IncludeResolved bool
 }
 
-// Lines returns errorfile lines ("path:line: text") for the PR's threads,
-// newest activity first. If root is a checkout where `craft get` has embedded
+// Lines returns errorfile lines ("path:line: text") for the PR's threads:
+// threads awaiting your reply (last comment by someone else) first, then
+// ones you replied to last; newest first within each group. Threads with
+// comments since your last push are marked "new". If root is a checkout where `craft get` has embedded
 // comments, lines point at the craft header of each thread's latest comment;
 // otherwise they use GitHub's line numbers.
 func Lines(it *model.Item, root string, dir *people.Directory, opts Options) []string {
 	type ent struct {
-		at   time.Time
-		line string
+		awaiting bool
+		at       time.Time
+		line     string
+	}
+	// "new" means newer than your last push (or, with no pushes, your last
+	// activity): things a push of yours can't have addressed yet.
+	var myLast, myPush time.Time
+	if dir != nil {
+		for _, ev := range it.AllEvents() {
+			if !dir.IsMe(ev.Actor) {
+				continue
+			}
+			if ev.At.After(myLast) {
+				myLast = ev.At
+			}
+			if (ev.Type == model.EvCommit || ev.Type == model.EvForcePush) && ev.At.After(myPush) {
+				myPush = ev.At
+			}
+		}
+		if !myPush.IsZero() {
+			myLast = myPush
+		}
 	}
 	cache := map[string][]string{}
 	var ents []ent
@@ -47,8 +69,11 @@ func Lines(it *model.Item, root string, dir *people.Directory, opts Options) []s
 			}
 		}
 		var flags []string
-		if dir != nil && dir.IsMe(last.Actor) {
+		awaiting := dir == nil || !dir.IsMe(last.Actor)
+		if !awaiting {
 			flags = append(flags, "you replied")
+		} else if dir != nil && last.At.After(myLast) {
+			flags = append(flags, "new")
 		}
 		if th.Resolved {
 			flags = append(flags, "resolved")
@@ -68,9 +93,17 @@ func Lines(it *model.Item, root string, dir *people.Directory, opts Options) []s
 		if r := []rune(body); len(r) > 200 {
 			body = string(r[:199]) + "…"
 		}
-		ents = append(ents, ent{last.At, fmt.Sprintf("%s:%d: %s%s: %s", th.Path, line, fl, who, body)})
+		ents = append(ents, ent{awaiting, last.At, fmt.Sprintf("%s:%d: %s%s: %s", th.Path, line, fl, who, body)})
 	}
-	slices.SortStableFunc(ents, func(a, b ent) int { return b.at.Compare(a.at) })
+	slices.SortStableFunc(ents, func(a, b ent) int {
+		if a.awaiting != b.awaiting {
+			if a.awaiting {
+				return -1
+			}
+			return 1
+		}
+		return b.at.Compare(a.at)
+	})
 	out := make([]string, len(ents))
 	for i, e := range ents {
 		out[i] = e.line
