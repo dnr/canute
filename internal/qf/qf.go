@@ -90,8 +90,8 @@ func Lines(it *model.Item, root string, dir *people.Directory, opts Options) []s
 			who = dir.Lookup(last.Actor).Plain()
 		}
 		body := sanitize.Replace(strings.TrimSpace(last.Body))
-		if r := []rune(body); len(r) > 200 {
-			body = string(r[:199]) + "…"
+		if r := []rune(body); len(r) > 80 {
+			body = string(r[:79]) + "…"
 		}
 		ents = append(ents, ent{awaiting, last.At, fmt.Sprintf("%s:%d: %s%s: %s", th.Path, line, fl, who, body)})
 	}
