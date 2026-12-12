@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -24,7 +25,7 @@ var (
 	selStyle     = lipgloss.NewStyle().Background(lipgloss.Color("237"))
 	unseenStyle  = lipgloss.NewStyle().Bold(true)
 	newStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("114"))
-	insiderStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
+	insiderStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("255"))
 	outsideStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("213"))
 	botStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
 	meStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("80")).Bold(true)
@@ -176,11 +177,19 @@ func (m *Model) renderDetail(reset bool) {
 
 func (m *Model) detailContent(x *triage.Assessment) string {
 	it := x.Item
+	m.terms = m.terms[:0]
+	for _, p := range x.ScoreParts {
+		for _, t := range p.Matches {
+			if !slices.ContainsFunc(m.terms, func(u string) bool { return strings.EqualFold(t, u) }) {
+				m.terms = append(m.terms, t)
+			}
+		}
+	}
 	w := min(m.width, 120)
 	var b strings.Builder
 	line := func(s string) { b.WriteString(s + "\n") }
 
-	line(title.Render(render.KindGlyph(it)+" "+string(it.Key)) + "  " + unseenStyle.Render(it.Title))
+	line(title.Render(render.KindGlyph(it)+" "+string(it.Key)) + "  " + unseenStyle.Render(highlight(it.Title, m.terms)))
 	line(dim.Render(it.URL))
 	meta := []string{it.State}
 	if it.Draft {
@@ -242,6 +251,13 @@ func (m *Model) detailContent(x *triage.Assessment) string {
 			if p.Err != "" {
 				s += errStyle.Render("  error: " + p.Err)
 			}
+			if len(p.Matches) > 0 {
+				var q []string
+				for _, mt := range p.Matches {
+					q = append(q, fmt.Sprintf("%q", mt))
+				}
+				s += infoStyle.Render("  matched " + strings.Join(q, ", "))
+			}
 			line(s)
 		}
 	} else {
@@ -270,7 +286,7 @@ func (m *Model) detailContent(x *triage.Assessment) string {
 	if body := cleanMarkdown(it.Body, m.tc.Dir); body != "" {
 		line("")
 		line(sectionStyle.Render("description"))
-		line(m.md.render(body, w-2))
+		line(highlight(m.md.render(body, w-2), m.terms))
 	}
 
 	// Full timeline, condensed.
@@ -347,7 +363,7 @@ func (m *Model) renderEvents(b *strings.Builder, it *model.Item, evs []model.Eve
 					continue
 				}
 				b.WriteString(ch + "\n")
-				b.WriteString(indent(m.md.render(cleanMarkdown(c.Body, m.tc.Dir), w-6), "│ ") + "\n")
+				b.WriteString(indent(highlight(m.md.render(cleanMarkdown(c.Body, m.tc.Dir), w-6), m.terms), "│ ") + "\n")
 			}
 		case model.EvComment, model.EvOpened:
 			if ev.Type == model.EvOpened {
@@ -355,7 +371,7 @@ func (m *Model) renderEvents(b *strings.Builder, it *model.Item, evs []model.Eve
 				continue
 			}
 			b.WriteString("\n" + hdr + " commented\n")
-			b.WriteString(indent(m.md.render(cleanMarkdown(ev.Body, m.tc.Dir), w-4), "  ") + "\n")
+			b.WriteString(indent(highlight(m.md.render(cleanMarkdown(ev.Body, m.tc.Dir), w-4), m.terms), "  ") + "\n")
 		case model.EvReview:
 			st := strings.ToLower(strings.ReplaceAll(ev.State, "_", " "))
 			if ev.State == "APPROVED" {
@@ -365,7 +381,7 @@ func (m *Model) renderEvents(b *strings.Builder, it *model.Item, evs []model.Eve
 			}
 			b.WriteString("\n" + hdr + " " + st + "\n")
 			if strings.TrimSpace(ev.Body) != "" {
-				b.WriteString(indent(m.md.render(cleanMarkdown(ev.Body, m.tc.Dir), w-4), "  ") + "\n")
+				b.WriteString(indent(highlight(m.md.render(cleanMarkdown(ev.Body, m.tc.Dir), w-4), m.terms), "  ") + "\n")
 			}
 		default:
 			b.WriteString(hdr + " " + render.EventSummary(ev) + "\n")

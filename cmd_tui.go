@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/spf13/cobra"
 	"os"
@@ -22,6 +23,11 @@ func runTUI(cmd *cobra.Command, args []string) error {
 	m := tui.New(cmd.Context(), a)
 	// CANUTE_NOSYNC=1 disables background sync (for testing).
 	m.NoSync = os.Getenv("CANUTE_NOSYNC") != ""
+	// Alternate scroll mode: in the alt screen, xterm turns mouse wheel
+	// events into up/down arrow keys. Unlike mouse reporting, this keeps
+	// normal text selection working.
+	fmt.Print("\x1b[?1007h")
+	defer fmt.Print("\x1b[?1007l")
 	_, err = tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(cmd.Context())).Run()
 	return err
 }

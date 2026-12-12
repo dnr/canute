@@ -46,9 +46,6 @@ type Sync struct {
 	Searches []string `toml:"searches"`
 	// Notifications enables pulling the notifications API.
 	Notifications *bool `toml:"notifications"`
-	// WriteBack enables marking GitHub notification threads done/ignored when
-	// you mark done/mute in canute.
-	WriteBack bool `toml:"write_back"`
 }
 
 type Repo struct {

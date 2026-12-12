@@ -23,6 +23,8 @@ type ScorePart struct {
 	Note  string
 	Delta float64
 	Err   string
+	// Matches are the text snippets TitleHas/TextHas matched for this rule.
+	Matches []string
 }
 
 type compiledRule struct {
@@ -68,7 +70,19 @@ type Env struct {
 	AgeDays      float64
 	Commenters   []string // logins of everyone who commented or reviewed
 
-	fam map[string]float64
+	fam  map[string]float64
+	hits *[]string // text matches recorded by TitleHas/TextHas
+}
+
+func (e Env) hit(re *regexp.Regexp, s string) bool {
+	m := re.FindString(s)
+	if m == "" {
+		return re.MatchString(s) // empty match
+	}
+	if e.hits != nil && !slices.Contains(*e.hits, m) {
+		*e.hits = append(*e.hits, m)
+	}
+	return true
 }
 
 func globMatch(pattern, path string) bool {
@@ -165,12 +179,12 @@ func cachedRE(pat string) *regexp.Regexp {
 }
 
 // TitleHas: title matches the regexp (case-insensitive).
-func (e Env) TitleHas(pat string) bool { return cachedRE(pat).MatchString(e.Title) }
+func (e Env) TitleHas(pat string) bool { return e.hit(cachedRE(pat), e.Title) }
 
 // TextHas: title or body matches the regexp (case-insensitive).
 func (e Env) TextHas(pat string) bool {
 	re := cachedRE(pat)
-	return re.MatchString(e.Title) || re.MatchString(e.Body)
+	return e.hit(re, e.Title) || e.hit(re, e.Body)
 }
 
 // AuthorIn: author login is one of the given logins (case-insensitive).
@@ -251,9 +265,12 @@ func (s *Scorer) Score(c *Context, a *Assessment) (float64, []ScorePart) {
 		return 0, nil
 	}
 	env := s.env(c, a)
+	var hits []string
+	env.hits = &hits
 	var total float64
 	var parts []ScorePart
 	for _, r := range s.rules {
+		hits = hits[:0]
 		if r.when != nil {
 			out, err := expr.Run(r.when, env)
 			if err != nil {
@@ -277,7 +294,7 @@ func (s *Scorer) Score(c *Context, a *Assessment) (float64, []ScorePart) {
 			continue
 		}
 		total += d
-		parts = append(parts, ScorePart{Rule: r.cfg.Name, Note: r.cfg.Note, Delta: d})
+		parts = append(parts, ScorePart{Rule: r.cfg.Name, Note: r.cfg.Note, Delta: d, Matches: slices.Clone(hits)})
 	}
 	return total, parts
 }

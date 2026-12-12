@@ -93,17 +93,3 @@ func nextLink(link string) string {
 	}
 	return ""
 }
-
-// MarkThreadDone marks a notification thread as done (removes it from the inbox).
-func (c *Client) MarkThreadDone(ctx context.Context, threadID string) error {
-	_, err := c.REST(ctx, "DELETE", "/notifications/threads/"+url.PathEscape(threadID), nil, nil, nil)
-	return err
-}
-
-// IgnoreThread sets the thread subscription to ignored, which mutes future
-// notifications for it on GitHub.
-func (c *Client) IgnoreThread(ctx context.Context, threadID string) error {
-	_, err := c.REST(ctx, "PUT", "/notifications/threads/"+url.PathEscape(threadID)+"/subscription", nil,
-		map[string]any{"ignored": true}, nil)
-	return err
-}

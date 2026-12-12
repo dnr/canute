@@ -20,7 +20,7 @@ func main() {
 		RunE:         runTUI,
 	}
 	root.PersistentFlags().StringVar(&cfgPath, "config", "", "config file (default ~/.config/canute/config.toml)")
-	root.AddCommand(syncCmd(), lsCmd(), showCmd(), famCmd(), markCmd(), tuiCmd(), snapshotCmd())
+	root.AddCommand(syncCmd(), lsCmd(), showCmd(), famCmd(), markCmd(), tuiCmd(), snapshotCmd(), qfCmd())
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()

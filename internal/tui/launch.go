@@ -6,7 +6,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 
@@ -135,93 +134,67 @@ func (m *Model) craft(x *triage.Assessment) tea.Cmd {
 	return tea.ExecProcess(exec.Command("sh", "-c", script), func(err error) tea.Msg { return execDoneMsg{err} })
 }
 
-// showOwnPR finds lanes with a bookmark for the PR's head branch, writes a
-// quickfix file of unresolved review threads, and shows commands to copy.
+// showOwnPR finds lanes with a bookmark for the PR's head branch and shows
+// commands to copy: craft get (serialize comments into the working copy on
+// the PR head) then vim with a quickfix list of unresolved threads.
 func (m *Model) showOwnPR(x *triage.Assessment) {
 	it := x.Item
 	root := m.App.Cfg.Launch.LaneRoot
 	repoName := repoShortName(it.Repo)
-	var dirs []string
+	type found struct {
+		dir   string
+		dirty bool
+	}
+	var lanes []found
 	ents, _ := filepath.Glob(filepath.Join(root, "*", ".tlane.json"))
 	for _, e := range ents {
 		dir := filepath.Join(filepath.Dir(e), repoName)
 		out, err := jjOut(dir, "bookmark", "list", "--", it.HeadRef)
 		if err == nil && strings.HasPrefix(strings.TrimSpace(out), it.HeadRef+":") {
-			dirs = append(dirs, dir)
+			l := found{dir: dir}
+			if d, err := jjOut(dir, "diff", "-r", "@", "--summary"); err == nil {
+				l.dirty = strings.TrimSpace(d) != ""
+			}
+			lanes = append(lanes, l)
 		}
 	}
-	qf, n, err := m.writeQuickfix(x)
+	unresolved := 0
+	for _, th := range it.Threads {
+		if !th.Resolved {
+			unresolved++
+		}
+	}
+	qfArg := fmt.Sprintf("<(canute qf %s)", it.Key)
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s  %s\n", title.Render(fmt.Sprintf("#%d", it.Number)), it.Title)
-	fmt.Fprintf(&b, "branch %s\n\n", it.HeadRef)
-	if err != nil {
-		fmt.Fprintf(&b, "%s\n", errStyle.Render("quickfix: "+err.Error()))
-	}
+	fmt.Fprintf(&b, "branch %s · %d unresolved thread%s\n\n", it.HeadRef, unresolved, map[bool]string{true: "", false: "s"}[unresolved == 1])
 	m.popupCmd = ""
+	dirs := []string{}
+	for _, l := range lanes {
+		dirs = append(dirs, l.dir)
+	}
 	if len(dirs) == 0 {
-		fmt.Fprintf(&b, "No lane has bookmark %q.\n", it.HeadRef)
-		if n > 0 {
-			fmt.Fprintf(&b, "\nQuickfix (%d unresolved threads):\n  vim -q %s\n", n, m.homeRel(qf))
-			m.popupCmd = "vim -q " + m.homeRel(qf)
-		}
+		fmt.Fprintf(&b, "No lane has bookmark %q; from the right checkout:\n", it.HeadRef)
+		dirs = append(dirs, "")
 	}
 	for i, d := range dirs {
-		cmd := "cd " + m.homeRel(d)
-		if n > 0 {
-			cmd += " && vim -q " + m.homeRel(qf)
+		cd := ""
+		if d != "" {
+			cd = "cd " + m.homeRel(d) + " && "
 		}
+		cmd := fmt.Sprintf("%scraft get %d && vim -q %s", cd, it.Number, qfArg)
 		if i == 0 {
 			m.popupCmd = cmd
 		}
 		fmt.Fprintf(&b, "  %s\n", cmd)
+		if i < len(lanes) && lanes[i].dirty {
+			fmt.Fprintf(&b, "    %s\n", infoStyle.Render("(working copy has changes; craft get will refuse until committed)"))
+		}
 	}
-	if n > 0 {
-		fmt.Fprintf(&b, "\n%d unresolved thread%s in quickfix (newest first).\n", n, map[bool]string{true: "", false: "s"}[n == 1])
-	}
-	b.WriteString("\n" + dim.Render("y: copy first command"))
+	b.WriteString("\n" + dim.Render("craft get fetches the PR head and embeds comments in a new change on top;"))
+	b.WriteString("\n" + dim.Render("canute qf then points vim at each unresolved thread, newest first."))
+	b.WriteString("\n" + dim.Render("Without craft: vim -q "+qfArg+" (GitHub line numbers)."))
+	b.WriteString("\n\n" + dim.Render("y: copy first command"))
 	m.popup = b.String()
 	m.mode = modePopup
-}
-
-var qfSanitize = strings.NewReplacer("\n", " ", "\r", " ", "\t", " ")
-
-// writeQuickfix writes unresolved threads as a vim errorfile.
-func (m *Model) writeQuickfix(x *triage.Assessment) (string, int, error) {
-	it := x.Item
-	type ent struct {
-		at   time.Time
-		line string
-	}
-	var ents []ent
-	for _, th := range it.Threads {
-		last := th.Last()
-		if th.Resolved || last == nil {
-			continue
-		}
-		who := m.tc.Dir.Lookup(last.Actor).Plain()
-		state := ""
-		if m.tc.Dir.IsMe(last.Actor) {
-			state = "(you replied) "
-		}
-		if th.Outdated {
-			state += "(outdated) "
-		}
-		line := max(th.Line, 1)
-		ents = append(ents, ent{last.At, fmt.Sprintf("%s:%d: %s%s: %s", th.Path, line, state, who,
-			trunc(qfSanitize.Replace(strings.TrimSpace(last.Body)), 200))})
-	}
-	if len(ents) == 0 {
-		return "", 0, nil
-	}
-	slices.SortFunc(ents, func(a, b ent) int { return b.at.Compare(a.at) })
-	dir := filepath.Join(m.App.Cfg.StateDir, "qf")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", 0, err
-	}
-	path := filepath.Join(dir, fmt.Sprintf("%s-%d.qf", repoShortName(it.Repo), it.Number))
-	var sb strings.Builder
-	for _, e := range ents {
-		sb.WriteString(e.line + "\n")
-	}
-	return path, len(ents), os.WriteFile(path, []byte(sb.String()), 0o600)
 }

@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/glamour"
+	"github.com/charmbracelet/glamour/ansi"
+	"github.com/charmbracelet/glamour/styles"
 
 	"github.com/dnr/canute/internal/people"
 )
@@ -97,6 +99,33 @@ func replaceMentions(s string, dir *people.Directory) string {
 	return strings.Join(parts, "`")
 }
 
+// brightStyle is glamour's dark style with near-white body text.
+func brightStyle() ansi.StyleConfig {
+	cfg := styles.DarkStyleConfig
+	white := "255"
+	cfg.Document.Color = &white
+	cfg.Paragraph.Color = &white
+	cfg.Item.Color = &white
+	return cfg
+}
+
+// highlight marks case-insensitive occurrences of terms in rendered text
+// with reverse video. Matches that glamour split with escape codes are
+// missed.
+func highlight(s string, terms []string) string {
+	for _, t := range terms {
+		if len(strings.TrimSpace(t)) < 3 {
+			continue
+		}
+		re, err := regexp.Compile("(?i)" + regexp.QuoteMeta(t))
+		if err != nil {
+			continue
+		}
+		s = re.ReplaceAllStringFunc(s, func(m string) string { return "\x1b[7m" + m + "\x1b[27m" })
+	}
+	return s
+}
+
 type mdRenderer struct {
 	width int
 	r     *glamour.TermRenderer
@@ -108,7 +137,7 @@ func (m *mdRenderer) render(s string, width int) string {
 	}
 	if m.r == nil || m.width != width {
 		r, err := glamour.NewTermRenderer(
-			glamour.WithStandardStyle("dark"),
+			glamour.WithStyles(brightStyle()),
 			glamour.WithWordWrap(width),
 			glamour.WithPreservedNewLines(),
 		)

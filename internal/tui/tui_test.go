@@ -146,3 +146,54 @@ func TestMarkdownCleanup(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 }
+
+func TestFlagPromoteUndoBulk(t *testing.T) {
+	m := setup(t)
+	// Move to the area item (#2) and flag it: it moves to action.
+	key(m, "j")
+	if x := m.current(); x == nil || x.Item.Number != 2 {
+		t.Fatalf("cursor on %v", x)
+	}
+	key(m, "f")
+	if v := view(m); !strings.Contains(v, "── action (2)") || !strings.Contains(v, "flagged by you") {
+		t.Fatalf("flag:\n%s", v)
+	}
+	key(m, "u")
+	if v := view(m); !strings.Contains(v, "── action (1)") {
+		t.Fatalf("undo flag:\n%s", v)
+	}
+	// Promote to involved.
+	x := m.current()
+	if x == nil || x.Item.Number != 2 {
+		t.Fatalf("cursor after undo on %v", x)
+	}
+	key(m, "i")
+	if v := view(m); !strings.Contains(v, "── involved (1)") {
+		t.Fatalf("promote:\n%s", v)
+	}
+	// Persisted.
+	us, _ := m.App.Store.GetUserState("org/repo#2")
+	if us.InvolvedAt.IsZero() {
+		t.Error("promote not persisted")
+	}
+	// Bulk done the low bucket (collapsed): needs two presses.
+	key(m, "G")
+	key(m, "z")
+	key(m, "G")
+	key(m, "D")
+	if v := view(m); !strings.Contains(v, "press D again") {
+		t.Fatalf("confirm:\n%s", v)
+	}
+	key(m, "D")
+	if v := view(m); strings.Contains(v, "boring issue") {
+		t.Fatalf("bulk done:\n%s", v)
+	}
+}
+
+func TestOpenKeys(t *testing.T) {
+	m := setup(t)
+	key(m, "o")
+	if m.mode != modeDetail {
+		t.Fatal("o should open detail")
+	}
+}

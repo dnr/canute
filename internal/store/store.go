@@ -89,10 +89,37 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
-	return &Store{db: db}, nil
+	st := &Store{db: db}
+	if err := st.migrate(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
+	return st, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// addColumns are columns added after the initial schema.
+var addColumns = []struct{ table, column, def string }{
+	{"user_state", "flagged_at", "INTEGER NOT NULL DEFAULT 0"},
+	{"user_state", "involved_at", "INTEGER NOT NULL DEFAULT 0"},
+}
+
+func (s *Store) migrate() error {
+	for _, c := range addColumns {
+		var n int
+		err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name = ?`, c.table, c.column).Scan(&n)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			if _, err := s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", c.table, c.column, c.def)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
 
 func ts(t time.Time) int64 {
 	if t.IsZero() {
@@ -249,11 +276,13 @@ type UserState struct {
 	DoneAt      time.Time // dismissed until new activity
 	MutedAt     time.Time // hidden except direct mentions/review requests
 	SnoozeUntil time.Time // hidden until this time
+	FlaggedAt   time.Time // manually flagged: shows as an action
+	InvolvedAt  time.Time // manually promoted to involved
 	Note        string
 }
 
 func (s *Store) UserStates() (map[model.Key]UserState, error) {
-	rows, err := s.db.Query(`SELECT key, seen_at, done_at, muted_at, snooze_until, note FROM user_state`)
+	rows, err := s.db.Query(`SELECT key, ` + userStateCols + ` FROM user_state`)
 	if err != nil {
 		return nil, err
 	}
@@ -261,23 +290,68 @@ func (s *Store) UserStates() (map[model.Key]UserState, error) {
 	out := map[model.Key]UserState{}
 	for rows.Next() {
 		var k string
-		var a, b, c, d int64
-		var us UserState
-		if err := rows.Scan(&k, &a, &b, &c, &d, &us.Note); err != nil {
+		us, err := scanUserState(rows, &k)
+		if err != nil {
 			return nil, err
 		}
-		us.SeenAt, us.DoneAt, us.MutedAt, us.SnoozeUntil = fromTS(a), fromTS(b), fromTS(c), fromTS(d)
 		out[model.Key(k)] = us
 	}
 	return out, rows.Err()
 }
 
+const userStateCols = `seen_at, done_at, muted_at, snooze_until, flagged_at, involved_at, note`
+
+func scanUserState(r interface{ Scan(...any) error }, key *string) (UserState, error) {
+	var a, b, c, d, e, f int64
+	var us UserState
+	if err := r.Scan(key, &a, &b, &c, &d, &e, &f, &us.Note); err != nil {
+		return us, err
+	}
+	us.SeenAt, us.DoneAt, us.MutedAt, us.SnoozeUntil = fromTS(a), fromTS(b), fromTS(c), fromTS(d)
+	us.FlaggedAt, us.InvolvedAt = fromTS(e), fromTS(f)
+	return us, nil
+}
+
+// GetUserState returns one item's state (zero value if none).
+func (s *Store) GetUserState(key model.Key) (UserState, error) {
+	var k string
+	us, err := scanUserState(s.db.QueryRow(`SELECT key, `+userStateCols+` FROM user_state WHERE key = ?`, key), &k)
+	if errors.Is(err, sql.ErrNoRows) {
+		return UserState{}, nil
+	}
+	return us, err
+}
+
 func (s *Store) PutUserState(key model.Key, us UserState) error {
-	_, err := s.db.Exec(`INSERT INTO user_state (key, seen_at, done_at, muted_at, snooze_until, note) VALUES (?, ?, ?, ?, ?, ?)
+	_, err := s.db.Exec(`INSERT INTO user_state (key, `+userStateCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(key) DO UPDATE SET seen_at=excluded.seen_at, done_at=excluded.done_at, muted_at=excluded.muted_at,
-		  snooze_until=excluded.snooze_until, note=excluded.note`,
-		key, ts(us.SeenAt), ts(us.DoneAt), ts(us.MutedAt), ts(us.SnoozeUntil), us.Note)
+		  snooze_until=excluded.snooze_until, flagged_at=excluded.flagged_at, involved_at=excluded.involved_at,
+		  note=excluded.note`,
+		key, ts(us.SeenAt), ts(us.DoneAt), ts(us.MutedAt), ts(us.SnoozeUntil), ts(us.FlaggedAt), ts(us.InvolvedAt), us.Note)
 	return err
+}
+
+// PutUserStates writes many states (and logs action for each) in one
+// transaction.
+func (s *Store) PutUserStates(states map[model.Key]UserState, action string, at time.Time) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for k, us := range states {
+		if _, err := tx.Exec(`INSERT INTO user_state (key, `+userStateCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(key) DO UPDATE SET seen_at=excluded.seen_at, done_at=excluded.done_at, muted_at=excluded.muted_at,
+			  snooze_until=excluded.snooze_until, flagged_at=excluded.flagged_at, involved_at=excluded.involved_at,
+			  note=excluded.note`,
+			k, ts(us.SeenAt), ts(us.DoneAt), ts(us.MutedAt), ts(us.SnoozeUntil), ts(us.FlaggedAt), ts(us.InvolvedAt), us.Note); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO actions (key, action, at) VALUES (?, ?, ?)`, k, action, ts(at)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // LogAction records a user action (for learning / rule suggestions later).

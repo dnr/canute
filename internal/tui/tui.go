@@ -30,12 +30,17 @@ const (
 type filterMode int
 
 const (
-	filterInbox  filterMode = iota // new stuff + action/mine/involved
-	filterAll                      // everything not muted/hidden
-	filterHidden                   // muted + hidden
+	filterInbox  filterMode = iota // everything not done/muted/snoozed
+	filterAll                      // everything
+	filterHidden                   // only done/muted/snoozed
 )
 
 var filterNames = [...]string{"inbox", "all", "muted/done"}
+
+type undoEntry struct {
+	key   model.Key
+	state store.UserState
+}
 
 type row struct {
 	header bool
@@ -66,9 +71,17 @@ type Model struct {
 	detailOpen time.Time
 	showWhy    bool
 	md         mdRenderer
+	terms      []string // score-matched text to highlight in detail
 
 	popup    string
 	popupCmd string // copied by y in popup
+
+	undo []undoEntry
+	// recent local state changes, re-applied over reloads that started
+	// before them.
+	recent map[model.Key]localChange
+	// confirmBulk is the bucket awaiting a second D press.
+	confirmBulk *triage.Bucket
 
 	status    string
 	statusErr bool
@@ -87,9 +100,15 @@ func New(ctx context.Context, a *app.App) *Model {
 }
 
 type reloadMsg struct {
-	as  []*triage.Assessment
-	tc  *triage.Context
-	err error
+	as      []*triage.Assessment
+	tc      *triage.Context
+	err     error
+	started time.Time
+}
+
+type localChange struct {
+	state store.UserState
+	at    time.Time
 }
 
 type syncDoneMsg struct {
@@ -120,9 +139,10 @@ func (m *Model) Init() tea.Cmd {
 }
 
 func (m *Model) reload() tea.Cmd {
+	started := time.Now()
 	return func() tea.Msg {
 		as, tc, err := m.App.AssessAll(m.ctx)
-		return reloadMsg{as, tc, err}
+		return reloadMsg{as, tc, err, started}
 	}
 }
 
@@ -171,6 +191,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.applyReload(msg.as, msg.tc)
+		// Re-apply local changes the reload may not have seen.
+		redo := map[model.Key]store.UserState{}
+		for k, c := range m.recent {
+			if !c.at.Before(msg.started) {
+				redo[k] = c.state
+			} else {
+				delete(m.recent, k)
+			}
+		}
+		if len(redo) > 0 {
+			m.applyLocal(redo)
+		}
 		return m, nil
 
 	case syncDoneMsg:
@@ -270,19 +302,11 @@ func (m *Model) visible(x *triage.Assessment) bool {
 	}
 	switch m.filter {
 	case filterHidden:
-		return x.Bucket == triage.BMuted || x.Bucket == triage.BHidden
+		return x.Bucket >= triage.BMuted
 	case filterAll:
-		return x.Bucket < triage.BMuted
+		return true
 	default:
-		switch x.Bucket {
-		case triage.BAction, triage.BMine:
-			return true
-		case triage.BInvolved:
-			return x.Unseen() || x.Item.IsOpen()
-		case triage.BArea, triage.BMaybe, triage.BLow:
-			return x.Unseen()
-		}
-		return false
+		return x.Bucket < triage.BMuted
 	}
 }
 
@@ -358,6 +382,9 @@ func (m *Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if key == "ctrl+c" {
 		return m, tea.Quit
 	}
+	if key != "D" {
+		m.confirmBulk = nil
+	}
 	if m.searching {
 		switch key {
 		case "enter":
@@ -417,7 +444,7 @@ func (m *Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.nextBucket(1)
 	case "shift+tab":
 		m.nextBucket(-1)
-	case "enter", "l", "right":
+	case "enter", "l", "right", "o":
 		if x := m.current(); x != nil {
 			m.openDetail(x)
 		}
@@ -441,8 +468,8 @@ func (m *Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.syncCmd()
 	case "?":
 		m.mode = modeHelp
-	case "X":
-		return m, m.markBucketSeen()
+	case "D":
+		return m, m.bulkDone()
 	default:
 		if cmd, ok := m.itemKey(key); ok {
 			return m, cmd
@@ -481,32 +508,46 @@ func (m *Model) itemKey(key string) (tea.Cmd, bool) {
 	now := time.Now()
 	switch key {
 	case "d":
-		return m.setState(k, "done", func(s *store.UserState) { s.DoneAt, s.SeenAt = now, now }, false), true
+		m.setState(k, "done", func(s *store.UserState) { s.DoneAt, s.SeenAt, s.FlaggedAt = now, now, time.Time{} })
 	case "m":
-		return m.setState(k, "mute", func(s *store.UserState) { s.MutedAt, s.SeenAt = now, now }, true), true
+		m.setState(k, "mute", func(s *store.UserState) { s.MutedAt, s.SeenAt = now, now })
 	case "s":
 		until := nextMorning(now)
-		return m.setState(k, "snooze", func(s *store.UserState) { s.SnoozeUntil, s.SeenAt = until, now }, false), true
+		m.setState(k, "snooze", func(s *store.UserState) { s.SnoozeUntil, s.SeenAt = until, now })
 	case "S":
 		until := nextMorning(now.AddDate(0, 0, 6))
-		return m.setState(k, "snooze-week", func(s *store.UserState) { s.SnoozeUntil, s.SeenAt = until, now }, false), true
+		m.setState(k, "snooze-week", func(s *store.UserState) { s.SnoozeUntil, s.SeenAt = until, now })
+	case "f":
+		if x.State.FlaggedAt.IsZero() {
+			m.setState(k, "flag", func(s *store.UserState) { s.FlaggedAt = now })
+		} else {
+			m.setState(k, "unflag", func(s *store.UserState) { s.FlaggedAt = time.Time{} })
+		}
+	case "i":
+		if x.State.InvolvedAt.IsZero() {
+			m.setState(k, "promote", func(s *store.UserState) { s.InvolvedAt = now })
+		} else {
+			m.setState(k, "unpromote", func(s *store.UserState) { s.InvolvedAt = time.Time{} })
+		}
 	case "U":
-		return m.setState(k, "reset", func(s *store.UserState) {
+		m.setState(k, "reset", func(s *store.UserState) {
 			s.DoneAt, s.MutedAt, s.SnoozeUntil = time.Time{}, time.Time{}, time.Time{}
-		}, false), true
+		})
 	case "x":
-		return m.setState(k, "seen", func(s *store.UserState) { s.SeenAt = now }, false), true
-	case "o":
+		m.setState(k, "seen", func(s *store.UserState) { s.SeenAt = now })
+	case "u":
+		m.undoLast()
+	case "O":
 		_ = exec.Command("xdg-open", x.Item.URL).Start()
-		m.setStatus(false, "opened %s", x.Item.URL)
-		return nil, true
+		m.setStatus(false, "xdg-open %s", x.Item.URL)
 	case "y":
 		m.copy(x.Item.URL)
-		return nil, true
 	case "c":
 		return m.craft(x), true
+	default:
+		return nil, false
 	}
-	return nil, false
+	return nil, true
 }
 
 func nextMorning(t time.Time) time.Time {
@@ -523,54 +564,126 @@ func (m *Model) find(k model.Key) *triage.Assessment {
 	return nil
 }
 
-func (m *Model) setState(k model.Key, action string, f func(*store.UserState), mute bool) tea.Cmd {
+// setState changes an item's state optimistically: memory first (instant),
+// then a single-row SQLite write. No network IO.
+func (m *Model) setState(k model.Key, action string, f func(*store.UserState)) {
+	x := m.find(k)
+	if x == nil {
+		return
+	}
+	old := x.State
+	nw := old
+	f(&nw)
 	if m.ReadOnly {
 		m.setStatus(false, "(read-only) %s %s", action, k)
-		return nil
+		return
 	}
-	if err := m.App.UpdateState(k, action, f); err != nil {
+	if action != "seen" {
+		m.undo = append(m.undo, undoEntry{k, old})
+		if len(m.undo) > 200 {
+			m.undo = m.undo[1:]
+		}
+	}
+	if err := m.App.SetState(k, action, nw); err != nil {
 		m.setStatus(true, "%v", err)
-		return nil
+		return
 	}
-	m.setStatus(false, "%s: %s", action, k)
-	if m.mode == modeDetail && action != "seen" {
+	m.applyLocal(map[model.Key]store.UserState{k: nw})
+	if m.mode == modeDetail && action != "seen" && action != "flag" && action != "unflag" &&
+		action != "promote" && action != "unpromote" {
 		m.closeDetail(false)
 	}
-	cmds := []tea.Cmd{m.reload()}
-	if action == "done" || action == "mute" {
-		cmds = append(cmds, func() tea.Msg {
-			if err := m.App.WriteBack(m.ctx, k, mute); err != nil {
-				return syncDoneMsg{err: fmt.Errorf("write-back: %w", err)}
-			}
-			return nil
-		})
-	}
-	return tea.Batch(cmds...)
+	m.setStatus(false, "%s: %s  (u to undo)", action, k)
 }
 
-func (m *Model) markBucketSeen() tea.Cmd {
+// applyLocal updates in-memory states and re-assesses just those items. The
+// cursor stays at the same row position, so acting on an item that leaves
+// the view lands on the next one.
+func (m *Model) applyLocal(states map[model.Key]store.UserState) {
+	if m.tc == nil {
+		return
+	}
+	if m.recent == nil {
+		m.recent = map[model.Key]localChange{}
+	}
+	now := time.Now()
+	for k, st := range states {
+		m.tc.User[k] = st
+		m.recent[k] = localChange{st, now}
+	}
+	for i, x := range m.as {
+		if _, ok := states[x.Item.Key]; ok {
+			m.as[i] = m.tc.Assess(x.Item)
+		}
+	}
+	app.SortAssessments(m.as)
+	m.buildRows()
+	m.fixCursor(1)
+	m.scrollToCursor()
+	if m.mode == modeDetail {
+		m.renderDetail(false)
+	}
+}
+
+func (m *Model) undoLast() {
+	if len(m.undo) == 0 {
+		m.setStatus(false, "nothing to undo")
+		return
+	}
+	e := m.undo[len(m.undo)-1]
+	m.undo = m.undo[:len(m.undo)-1]
+	if err := m.App.SetState(e.key, "undo", e.state); err != nil {
+		m.setStatus(true, "%v", err)
+		return
+	}
+	m.applyLocal(map[model.Key]store.UserState{e.key: e.state})
+	// Put the cursor on the restored item.
+	for i, r := range m.rows {
+		if !r.header && r.x.Item.Key == e.key {
+			m.cur = i
+		}
+	}
+	m.scrollToCursor()
+	m.setStatus(false, "undid %s", e.key)
+}
+
+// bulkDone marks every item in the cursor's bucket done (after a second D).
+func (m *Model) bulkDone() tea.Cmd {
 	if m.cur >= len(m.rows) {
 		return nil
 	}
 	b := m.rows[m.cur].bucket
+	var keys []model.Key
+	for _, x := range m.as {
+		if x.Bucket == b && m.visible(x) {
+			keys = append(keys, x.Item.Key)
+		}
+	}
+	if m.confirmBulk == nil || *m.confirmBulk != b {
+		m.confirmBulk = &b
+		m.setStatus(true, "press D again to mark all %d %s items done", len(keys), b)
+		return nil
+	}
+	m.confirmBulk = nil
+	if m.ReadOnly {
+		return nil
+	}
 	now := time.Now()
-	n := 0
-	for _, r := range m.rows {
-		if !r.header && r.bucket == b {
-			_ = m.App.UpdateState(r.x.Item.Key, "seen", func(s *store.UserState) { s.SeenAt = now })
-			n++
-		}
+	states := map[model.Key]store.UserState{}
+	for _, k := range keys {
+		x := m.find(k)
+		st := x.State
+		m.undo = append(m.undo, undoEntry{k, st})
+		st.DoneAt, st.SeenAt, st.FlaggedAt = now, now, time.Time{}
+		states[k] = st
 	}
-	if b == triage.BLow && !m.expandLow {
-		for _, x := range m.as {
-			if x.Bucket == b && m.visible(x) {
-				_ = m.App.UpdateState(x.Item.Key, "seen", func(s *store.UserState) { s.SeenAt = now })
-				n++
-			}
-		}
+	if err := m.App.Store.PutUserStates(states, "done-bulk", now); err != nil {
+		m.setStatus(true, "%v", err)
+		return nil
 	}
-	m.setStatus(false, "marked %d %s items seen", n, b)
-	return m.reload()
+	m.applyLocal(states)
+	m.setStatus(false, "marked %d %s items done (u undoes one at a time)", len(keys), b)
+	return nil
 }
 
 func (m *Model) copy(s string) {
@@ -603,12 +716,13 @@ func (m *Model) closeDetail(markSeen bool) tea.Cmd {
 	m.mode = modeList
 	m.detailKey = ""
 	if markSeen && k != "" {
-		_ = m.App.UpdateState(k, "view", func(s *store.UserState) {
-			if opened.After(s.SeenAt) {
-				s.SeenAt = opened
+		if x := m.find(k); x != nil && opened.After(x.State.SeenAt) {
+			st := x.State
+			st.SeenAt = opened
+			if err := m.App.SetState(k, "view", st); err == nil {
+				m.applyLocal(map[model.Key]store.UserState{k: st})
 			}
-		})
-		return m.reload()
+		}
 	}
 	return nil
 }
@@ -734,21 +848,26 @@ func (m *Model) listView() string {
 var helpText = `canute keys
 
  list                         item (list or detail)
-  j/k ↓/↑   move               d   done (hide until new activity)
+  j/k ↓/↑   move               d   done: hide until someone else is active
   J/K       half page          m   mute (mentions/review requests still surface)
   g/G       top/bottom         s   snooze until tomorrow 8am,  S  for a week
-  tab/S-tab next/prev bucket   U   clear done/mute/snooze
-  enter/l   open detail        x   mark seen
-  a         inbox/all/muted    o   open in browser
-  z         expand low bucket  y   copy URL (primary + clipboard)
-  /         search, esc clears c   craft: review PR in a rev lane / show
-  X         mark bucket seen           commands for your own PR
-  r         sync now
-  q         quit             detail
-                               q/esc/h  back (marks seen)
-                               n/N      next/prev item
-                               w        toggle score explanation
-                               j/k, space, pgup/pgdn  scroll
+  tab/S-tab next/prev bucket   f   flag/unflag: put in action ("flagged by you")
+  enter/o/l open detail        i   promote/unpromote to involved
+  a         inbox/all/muted    U   clear done/mute/snooze
+  z         expand low bucket  u   undo last change
+  /         search, esc clears x   mark seen (clears • and +N)
+  D D       done whole bucket  y   copy URL (primary + clipboard)
+  r         sync now           O   open in browser (xdg-open)
+  q         quit               c   craft: review in a rev lane / commands
+                                   for your own PR
+ detail
+  q/esc/h   back (marks seen)  w   toggle score explanation
+  n/N       next/prev item     j/k, space, pgup/pgdn, wheel: scroll
+
+ legend
+  ↑ open PR   ◌ draft PR   ⇥ merged PR   ✗ closed PR   ○ open issue   ● closed issue
+  •  new activity since you last viewed      +N  that many new events
+  names: plain = org member   ⊕name (@login) = outside org   ⚙login = bot
 
 (any key to close)`
 

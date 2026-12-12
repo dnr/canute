@@ -180,38 +180,20 @@ func SortAssessments(as []*triage.Assessment) {
 
 // UpdateState applies f to an item's user state and logs the action.
 func (a *App) UpdateState(key model.Key, action string, f func(*store.UserState)) error {
-	us, err := a.Store.UserStates()
+	s, err := a.Store.GetUserState(key)
 	if err != nil {
 		return err
 	}
-	s := us[key]
 	f(&s)
+	return a.SetState(key, action, s)
+}
+
+// SetState stores an item's user state and logs the action.
+func (a *App) SetState(key model.Key, action string, s store.UserState) error {
 	if err := a.Store.PutUserState(key, s); err != nil {
 		return err
 	}
 	return a.Store.LogAction(key, action, time.Now())
-}
-
-// WriteBack mirrors done/mute to GitHub notification threads, if enabled.
-func (a *App) WriteBack(ctx context.Context, key model.Key, mute bool) error {
-	if !a.Cfg.Sync.WriteBack {
-		return nil
-	}
-	notifs, err := a.Store.Notifs()
-	if err != nil {
-		return err
-	}
-	for _, n := range notifs[key] {
-		if mute {
-			if err := a.GH.IgnoreThread(ctx, n.ThreadID); err != nil {
-				return err
-			}
-		}
-		if err := a.GH.MarkThreadDone(ctx, n.ThreadID); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // Notify runs the configured notification command.
@@ -248,6 +230,9 @@ func (a *App) ResolveKey(s string) (model.Key, error) {
 		if repo == "" || strings.HasSuffix(r.Name, "/"+repo) {
 			return model.Key(r.Name + "#" + num), nil
 		}
+	}
+	if repo != "" && a.Cfg.Org != "" {
+		return model.Key(a.Cfg.Org + "/" + repo + "#" + num), nil
 	}
 	return "", fmt.Errorf("can't resolve %q", s)
 }

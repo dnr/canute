@@ -50,6 +50,7 @@ const (
 	RConflict
 	RReadyToMerge
 	RAssigned
+	RFlag // manually flagged by you
 )
 
 type Reason struct {
@@ -191,6 +192,10 @@ func (c *Context) Assess(it *model.Item) *Assessment {
 		actions = append(actions, Reason{Kind: kind, At: at, URL: url, Text: fmt.Sprintf(format, args...)})
 	}
 
+	if !a.State.FlaggedAt.IsZero() {
+		add(RFlag, a.State.FlaggedAt, "", "flagged by you")
+	}
+
 	// Mentions of you (or your teams) by others since your last activity.
 	{
 		var who []string
@@ -290,6 +295,9 @@ func (c *Context) Assess(it *model.Item) *Assessment {
 	if a.DirectReview {
 		a.Involvement = append(a.Involvement, "review requested")
 	}
+	if !a.State.InvolvedAt.IsZero() {
+		a.Involvement = append(a.Involvement, "promoted by you")
+	}
 	// Team review requests are not personal involvement; rules can score
 	// them via TeamReview.
 	for _, s := range c.Sources[it.Key] {
@@ -331,7 +339,7 @@ func (c *Context) Assess(it *model.Item) *Assessment {
 	})
 	st := a.State
 	for _, r := range actions {
-		if !open && r.Kind != RMention {
+		if !open && r.Kind != RMention && r.Kind != RFlag {
 			// On closed/merged items only mentions demand action.
 			a.Info = append(a.Info, r.Text)
 			continue
